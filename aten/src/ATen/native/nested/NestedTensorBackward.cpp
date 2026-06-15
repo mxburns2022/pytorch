@@ -68,6 +68,48 @@ std::tuple<Tensor, Tensor, Tensor> nested_linear_backward(
   return std::tuple<Tensor, Tensor, Tensor>{grad_input, grad_weight, grad_bias};
 }
 
+#define REDUCE_OP_BOOL(vec, nm) \
+std::transform_reduce(\
+    vec.begin(),\
+    vec.end(),\
+    true, [] (bool a, bool b) {return a && b;}, [] (Tensor a) {return a.nm();})\
+
+std::tuple<Tensor, Tensor, Tensor> nested_linear_backward(
+    const Tensor& input,
+    const std::vector<Tensor>& taylor_output,
+    const Tensor& weight,
+    std::array<bool, 3> output_mask) {
+  if (taylor_output.empty() || REDUCE_OP_BOOL(taylor_output, defined)) {
+    return std::tuple<Tensor, Tensor, Tensor>{Tensor(), Tensor(), Tensor()};
+  }
+  auto contiguous = 
+  Tensor grad_input, grad_weight, grad_bias;
+  auto grad_output_contiguous = grad_output.contiguous();
+  auto* nt_grad_output = get_nested_tensor_impl(grad_output_contiguous);
+  auto* nt_input = get_nested_tensor_impl(input);
+  TORCH_INTERNAL_ASSERT(nt_grad_output != nullptr);
+  TORCH_INTERNAL_ASSERT(nt_input != nullptr);
+  TORCH_INTERNAL_ASSERT(nested_tensor_impl_is_contiguous(nt_grad_output));
+  auto grad_output_buffer = nt_grad_output->get_buffer();
+  auto input_buffer = nt_input->get_buffer();
+
+  auto reshaped_grad = grad_output_buffer.reshape({-1, weight.size(0)});
+
+  if (output_mask[0]) {
+    auto grad_input_buffer = at::mm(reshaped_grad, weight).view({-1});
+    auto grad_input_nt_size = nt_input->get_nested_sizes().clone();
+    grad_input = wrap_buffer(grad_input_buffer, grad_input_nt_size);
+  }
+  if (output_mask[1]) {
+    grad_weight =
+        at::mm(reshaped_grad.t(), input_buffer.reshape({-1, weight.size(1)}));
+  }
+  if (output_mask[2]) {
+    grad_bias = reshaped_grad.sum(0);
+  }
+  return std::tuple<Tensor, Tensor, Tensor>{grad_input, grad_weight, grad_bias};
+}
+
 Tensor nested_softmax_backward(
     const Tensor& grad,
     const Tensor& output,
